@@ -28,7 +28,19 @@ module RegFile (
   localparam int NumRegs = 32;
   logic [`REG_SIZE] regs[NumRegs];
 
-  // TODO: your code here
+  assign rs1_data = (rs1 == 5'd0) ? 32'd0 : regs[rs1];
+  assign rs2_data = (rs2 == 5'd0) ? 32'd0 : regs[rs2];
+
+  always_ff @(posedge clk) begin
+        if (rst) begin
+ 
+            for (int i = 0; i < NumRegs; i++) begin
+                regs[i] <= 32'd0;
+            end
+        end else if (we && (rd != 5'd0)) begin
+            regs[rd] <= rd_data;
+        end
+    end
 
 endmodule
 
@@ -51,6 +63,11 @@ module DatapathSingleCycle (
     // the cycle status of the current cycle: should always be CYCLE_NO_STALL
     output cycle_status_e     trace_completed_cycle_status
 );
+
+  assign trace_completed_pc = pcCurrent;
+  assign trace_completed_insn = insn_from_imem;
+  assign trace_completed_cycle_status = CYCLE_NO_STALL;
+  
 
   // components of the instruction
   wire [6:0] insn_funct7;
@@ -85,6 +102,7 @@ module DatapathSingleCycle (
   wire [`REG_SIZE] imm_s_sext = {{20{imm_s[11]}}, imm_s[11:0]};
   wire [`REG_SIZE] imm_b_sext = {{19{imm_b[12]}}, imm_b[12:0]};
   wire [`REG_SIZE] imm_j_sext = {{11{imm_j[20]}}, imm_j[20:0]};
+  wire [`REG_SIZE] imm_u = {insn_from_imem[31:12], 12'b0};
 
   // opcodes - see section 19 of RiscV spec
   localparam bit [`OPCODE_SIZE] OpLoad = 7'b00_000_11;
@@ -201,30 +219,128 @@ module DatapathSingleCycle (
   // TODO: you will need to edit the port connections, however.
   wire [`REG_SIZE] rs1_data;
   wire [`REG_SIZE] rs2_data;
+  logic reg_we;             
+  logic [`REG_SIZE] rd_data;
   RegFile rf (
-    .clk(clk),
+   .clk(clk),
     .rst(rst),
-    .we(1'b0),
-    .rd(0),
-    .rd_data(0),
-    .rs1(0),
-    .rs2(0),
+    .we(reg_we),           
+    .rd(insn_rd),          
+    .rd_data(rd_data),     
+    .rs1(insn_rs1),        
+    .rs2(insn_rs2),        
     .rs1_data(rs1_data),
     .rs2_data(rs2_data));
 
   logic illegal_insn;
 
+  logic [`REG_SIZE] cla_a;
+  logic [`REG_SIZE] cla_b;
+  logic cla_cin;
+  wire [`REG_SIZE] cla_sum;
+
+  CarryLookaheadAdder cla (
+    .a(cla_a),
+    .b(cla_b),
+    .cin(cla_cin),
+    .sum(cla_sum)
+  );
+
+  logic take_branch;
+
   always_comb begin
     illegal_insn = 1'b0;
+    reg_we = 1'b0;
+    rd_data = 32'd0;
+    halt = 1'b0;
+
+    take_branch = 1'b0;
+
+    cla_a = 32'd0;
+    cla_b = 32'd0;
+    cla_cin = 1'b0;
 
     case (insn_opcode)
       OpLui: begin
-        // TODO: start here by implementing lui
+        reg_we = 1'b1;
+        rd_data = imm_u;
       end
+
+      OpRegImm: begin
+        reg_we = 1'b1;
+        case (insn_funct3)
+          3'b000: begin // ADDI
+            cla_a = rs1_data;
+            cla_b = imm_i_sext;
+            cla_cin = 1'b0;
+            rd_data = cla_sum;
+          end
+          3'b001: rd_data = rs1_data << imm_shamt;      // SLLI
+          3'b010: rd_data = ($signed(rs1_data) < $signed(imm_i_sext)) ? 32'd1 : 32'd0; // SLTI
+          3'b011: rd_data = (rs1_data < imm_i_sext) ? 32'd1 : 32'd0;                   // SLTIU
+          3'b100: rd_data = rs1_data ^ imm_i_sext;      // XORI
+          3'b101: begin // SRLI or SRAI
+            if (insn_srai) rd_data = $signed(rs1_data) >>> imm_shamt; // SRAI
+            else           rd_data = rs1_data >> imm_shamt;           // SRLI
+          end
+          3'b110: rd_data = rs1_data | imm_i_sext;      // ORI
+          3'b111: rd_data = rs1_data & imm_i_sext;      // ANDI
+          default: illegal_insn = 1'b1;
+        endcase
+      end
+
+      OpBranch: begin
+        case (insn_funct3)
+          3'b000: take_branch = (rs1_data == rs2_data);                  // BEQ
+          3'b001: take_branch = (rs1_data != rs2_data);                  // BNE
+          3'b100: take_branch = ($signed(rs1_data) < $signed(rs2_data)); // BLT
+          3'b101: take_branch = ($signed(rs1_data) >= $signed(rs2_data));// BGE
+          3'b110: take_branch = (rs1_data < rs2_data);                   // BLTU
+          3'b111: take_branch = (rs1_data >= rs2_data);                  // BGEU
+          default: begin
+        illegal_insn = 1'b1;
+      end
+        endcase
+      end
+
+      OpRegReg: begin
+        reg_we = 1'b1;
+        case (insn_funct3)
+          3'b000: begin // ADD or SUB
+            cla_a = rs1_data;
+            // If it's SUB, invert B and add 1 via cin (Two's Complement)
+            cla_b = insn_sub ? ~rs2_data : rs2_data;
+            cla_cin = insn_sub ? 1'b1 : 1'b0;
+            rd_data = cla_sum;
+          end
+          3'b001: rd_data = rs1_data << rs2_data[4:0];   // SLL (Shift Left Logical)
+          3'b010: rd_data = ($signed(rs1_data) < $signed(rs2_data)) ? 32'd1 : 32'd0; // SLT
+          3'b011: rd_data = (rs1_data < rs2_data) ? 32'd1 : 32'd0;                   // SLTU
+          3'b100: rd_data = rs1_data ^ rs2_data;         // XOR
+          3'b101: begin // SRL or SRA
+            if (insn_sra) rd_data = $signed(rs1_data) >>> rs2_data[4:0]; // SRA (Arithmetic)
+            else          rd_data = rs1_data >> rs2_data[4:0];           // SRL (Logical)
+          end
+          3'b110: rd_data = rs1_data | rs2_data;         // OR
+          3'b111: rd_data = rs1_data & rs2_data;         // AND
+          default: illegal_insn = 1'b1;
+        endcase
+      end
+
+      OpEnviron: begin
+        if (insn_ecall) halt = 1'b1;
+      end
+      
       default: begin
         illegal_insn = 1'b1;
       end
     endcase
+
+    if (take_branch) begin
+        pcNext = pcCurrent + imm_b_sext;
+    end else begin
+        pcNext = pcCurrent + 32'd4;
+    end
   end
 
 endmodule
