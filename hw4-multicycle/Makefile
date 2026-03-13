@@ -1,5 +1,6 @@
 SV_SYNTH_SOURCES=system/System.sv
 VERILOG_SYNTH_SOURCE=system/System.v
+TOP_MODULE=SystemResourceCheck
 
 TOP_MODULE_RESOURCE_CHECK=SystemResourceCheck
 CONSTRAINTS=../common/constraints/ulx3s.lpf
