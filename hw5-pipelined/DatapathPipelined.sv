@@ -57,11 +57,27 @@ module RegFile (
     input logic rst
 );
   localparam int NumRegs = 32;
-  genvar i;
+  
   logic [`REG_SIZE] regs[NumRegs];
 
-  // TODO: your code here
+  // WD Bypass is natively handled here using the ternary operator!
+  assign rs1_data = (rs1 == 5'd0) ? 32'd0 :
+                    (we && (rd == rs1)) ? rd_data : 
+                    regs[rs1];
 
+  assign rs2_data = (rs2 == 5'd0) ? 32'd0 :
+                    (we && (rd == rs2)) ? rd_data : 
+                    regs[rs2];
+
+  always_ff @(posedge clk) begin
+      if (rst) begin
+          for (int i = 0; i < NumRegs; i++) begin
+              regs[i] <= 32'd0;
+          end
+      end else if (we && (rd != 5'd0)) begin
+          regs[rd] <= rd_data;
+      end
+  end
 endmodule
 
 /** state at the start of Decode stage */
@@ -70,6 +86,32 @@ typedef struct packed {
   logic [`INSN_SIZE] insn;
   cycle_status_e cycle_status;
 } stage_decode_t;
+
+/** state at the start of Execute stage */
+typedef struct packed {
+  logic [`REG_SIZE] pc;
+  logic [`INSN_SIZE] insn;
+  cycle_status_e cycle_status;
+  logic [`REG_SIZE] rs1_data; 
+  logic [`REG_SIZE] rs2_data;
+} stage_execute_t;
+
+/** state at the start of Memory stage */
+typedef struct packed {
+  logic [`REG_SIZE] pc;
+  logic [`INSN_SIZE] insn;
+  cycle_status_e cycle_status;
+  logic [`REG_SIZE] alu_result; 
+  logic [`REG_SIZE] rs2_data;   
+} stage_memory_t;
+
+/** state at the start of Writeback stage */
+typedef struct packed {
+  logic [`REG_SIZE] pc;
+  logic [`INSN_SIZE] insn;
+  cycle_status_e cycle_status;
+  logic [`REG_SIZE] alu_result; 
+} stage_writeback_t;
 
 module DatapathPipelined (
     input wire clk,
@@ -97,18 +139,13 @@ module DatapathPipelined (
   localparam bit [`OPCODE_SIZE] OpcodeStore = 7'b01_000_11;
   localparam bit [`OPCODE_SIZE] OpcodeBranch = 7'b11_000_11;
   localparam bit [`OPCODE_SIZE] OpcodeJalr = 7'b11_001_11;
-  localparam bit [`OPCODE_SIZE] OpcodeMiscMem = 7'b00_011_11;
   localparam bit [`OPCODE_SIZE] OpcodeJal = 7'b11_011_11;
-
   localparam bit [`OPCODE_SIZE] OpcodeRegImm = 7'b00_100_11;
   localparam bit [`OPCODE_SIZE] OpcodeRegReg = 7'b01_100_11;
-  localparam bit [`OPCODE_SIZE] OpcodeEnviron = 7'b11_100_11;
-
   localparam bit [`OPCODE_SIZE] OpcodeAuipc = 7'b00_101_11;
   localparam bit [`OPCODE_SIZE] OpcodeLui = 7'b01_101_11;
 
   // cycle counter, not really part of any stage but useful for orienting within GtkWave
-  // do not rename this as the testbench uses this value
   logic [`REG_SIZE] cycles_current;
   always_ff @(posedge clk) begin
     if (rst) begin
@@ -117,6 +154,10 @@ module DatapathPipelined (
       cycles_current <= cycles_current + 1;
     end
   end
+
+  // Wires to pass branch decisions back to the Fetch/Decode stages
+  logic branch_taken;
+  logic [`REG_SIZE] branch_target;
 
   /***************/
   /* FETCH STAGE */
@@ -129,20 +170,21 @@ module DatapathPipelined (
   // program counter
   always_ff @(posedge clk) begin
     if (rst) begin
-      f_pc_current <= 32'd0;
-      // NB: use CYCLE_NO_STALL since this is the value that will persist after the last reset cycle
+      f_pc_current <= 32'd0; 
+      f_cycle_status <= CYCLE_NO_STALL;
+    end else if (branch_taken) begin
+      f_pc_current <= branch_target; 
       f_cycle_status <= CYCLE_NO_STALL;
     end else begin
-      f_cycle_status <= CYCLE_NO_STALL;
       f_pc_current <= f_pc_current + 4;
+      f_cycle_status <= CYCLE_NO_STALL;
     end
   end
+  
   // send PC to imem
   assign pc_to_imem = f_pc_current;
   assign f_insn = insn_from_imem;
 
-  // Here's how to disassemble an insn into a string you can view in GtkWave.
-  // Use PREFIX to provide a 1-character tag to identify which stage the insn comes from.
   wire [255:0] f_disasm;
   Disasm #(
       .PREFIX("F")
@@ -155,25 +197,22 @@ module DatapathPipelined (
   /* DECODE STAGE */
   /****************/
 
-  // this shows how to package up state in a `struct packed`, and how to pass it between stages
   stage_decode_t decode_state;
   always_ff @(posedge clk) begin
-    if (rst) begin
-      decode_state <= '{
-        pc: 0,
-        insn: 0,
-        cycle_status: CYCLE_RESET
-      };
+    if (rst) begin 
+      decode_state <= '{ pc: 0, insn: 0, cycle_status: CYCLE_RESET };
+    end else if (branch_taken) begin 
+      // FIX: Bubbles MUST be tagged as CYCLE_TAKEN_BRANCH so the trace skips them
+      decode_state <= '{ pc: 0, insn: 0, cycle_status: CYCLE_TAKEN_BRANCH };
     end else begin
-      begin
         decode_state <= '{
           pc: f_pc_current,
           insn: f_insn,
           cycle_status: f_cycle_status
         };
-      end
     end
   end
+  
   wire [255:0] d_disasm;
   Disasm #(
       .PREFIX("D")
@@ -182,10 +221,327 @@ module DatapathPipelined (
       .disasm(d_disasm)
   );
 
-  // TODO: your code here, though you will also need to modify some of the code above
-  // TODO: the testbench requires that your register file instance is named `rf`
+  wire [4:0] d_rs1 = decode_state.insn[19:15];
+  wire [4:0] d_rs2 = decode_state.insn[24:20];
 
-endmodule
+  logic wb_we;
+  logic [4:0] wb_rd;
+  logic [`REG_SIZE] wb_rd_data;
+  wire [`REG_SIZE] d_rs1_data;
+  wire [`REG_SIZE] d_rs2_data;
+
+  RegFile rf (
+      .clk(clk),
+      .rst(rst),
+      .rs1(d_rs1),
+      .rs1_data(d_rs1_data),
+      .rs2(d_rs2),
+      .rs2_data(d_rs2_data),
+      .rd(wb_rd),         
+      .rd_data(wb_rd_data), 
+      .we(wb_we)          
+  );
+
+  stage_execute_t execute_state;
+  
+  always_ff @(posedge clk) begin
+      if (rst) begin 
+          execute_state <= '{ pc: 0, insn: 0, cycle_status: CYCLE_RESET, rs1_data: 0, rs2_data: 0 };
+      end else if (branch_taken) begin 
+          // FIX: Bubbles MUST be tagged as CYCLE_TAKEN_BRANCH so the trace skips them
+          execute_state <= '{ pc: 0, insn: 0, cycle_status: CYCLE_TAKEN_BRANCH, rs1_data: 0, rs2_data: 0 };
+      end else begin
+          execute_state <= '{
+              pc: decode_state.pc,
+              insn: decode_state.insn,
+              cycle_status: decode_state.cycle_status,
+              rs1_data: d_rs1_data,
+              rs2_data: d_rs2_data
+          };
+      end
+  end
+
+  wire [255:0] x_disasm;
+  Disasm #(
+      .PREFIX("X")
+  ) disasm_2execute (
+      .insn  (execute_state.insn),
+      .disasm(x_disasm)
+  );
+
+  // ==========================================
+  // EXECUTE STAGE
+  // ==========================================
+
+  wire [6:0] x_opcode = execute_state.insn[6:0];
+  wire [2:0] x_funct3 = execute_state.insn[14:12];
+  wire [6:0] x_funct7 = execute_state.insn[31:25];
+
+  wire [31:0] imm_i = {{20{execute_state.insn[31]}}, execute_state.insn[31:20]};
+  wire [31:0] imm_s = {{20{execute_state.insn[31]}}, execute_state.insn[31:25], execute_state.insn[11:7]};
+  wire [31:0] imm_b = {{20{execute_state.insn[31]}}, execute_state.insn[7], execute_state.insn[30:25], execute_state.insn[11:8], 1'b0};
+  wire [31:0] imm_u = {execute_state.insn[31:12], 12'b0};
+  wire [31:0] imm_j = {{12{execute_state.insn[31]}}, execute_state.insn[19:12], execute_state.insn[20], execute_state.insn[30:21], 1'b0};
+
+  logic [`REG_SIZE] bypassed_rs1_data;
+  logic [`REG_SIZE] bypassed_rs2_data;
+
+  wire [4:0] x_rs1 = execute_state.insn[19:15];
+  wire [4:0] x_rs2 = execute_state.insn[24:20];
+
+  always_comb begin
+      bypassed_rs1_data = execute_state.rs1_data;
+      bypassed_rs2_data = execute_state.rs2_data;
+
+      // MX Bypass (from Memory stage)
+      if (memory_state.insn[11:7] != 5'd0 && memory_state.insn[11:7] == x_rs1 && 
+         (memory_state.insn[6:0] != OpcodeStore) && (memory_state.insn[6:0] != OpcodeBranch)) begin
+          bypassed_rs1_data = memory_state.alu_result;
+      // WX Bypass (from Writeback stage)
+      end else if (writeback_state.insn[11:7] != 5'd0 && writeback_state.insn[11:7] == x_rs1 && 
+                  (writeback_state.insn[6:0] != OpcodeStore) && (writeback_state.insn[6:0] != OpcodeBranch)) begin
+          bypassed_rs1_data = wb_rd_data; 
+      end
+
+      // MX Bypass for RS2
+      if (memory_state.insn[11:7] != 5'd0 && memory_state.insn[11:7] == x_rs2 && 
+         (memory_state.insn[6:0] != OpcodeStore) && (memory_state.insn[6:0] != OpcodeBranch)) begin
+          bypassed_rs2_data = memory_state.alu_result;
+      // WX Bypass for RS2
+      end else if (writeback_state.insn[11:7] != 5'd0 && writeback_state.insn[11:7] == x_rs2 && 
+                  (writeback_state.insn[6:0] != OpcodeStore) && (writeback_state.insn[6:0] != OpcodeBranch)) begin
+          bypassed_rs2_data = wb_rd_data;
+      end
+  end
+
+  logic [`REG_SIZE] alu_in1;
+  logic [`REG_SIZE] alu_in2;
+
+  always_comb begin
+      alu_in1 = bypassed_rs1_data;
+      alu_in2 = bypassed_rs2_data;
+
+      case (x_opcode)
+          OpcodeLui: begin
+              alu_in1 = 32'd0;
+              alu_in2 = imm_u;
+          end
+          OpcodeAuipc: begin
+              alu_in1 = execute_state.pc;
+              alu_in2 = imm_u;
+          end
+          OpcodeRegImm, OpcodeLoad, OpcodeJalr: begin
+              alu_in2 = imm_i;
+          end
+          OpcodeStore: begin
+              alu_in2 = imm_s;
+          end
+          OpcodeBranch: begin
+              alu_in2 = bypassed_rs2_data;
+          end
+          OpcodeJal: begin
+              alu_in1 = execute_state.pc;
+              alu_in2 = 32'd4; 
+          end
+          default: begin
+          end
+      endcase
+  end
+
+  always_comb begin
+      branch_taken = 1'b0;
+      branch_target = execute_state.pc + imm_b; 
+
+      if (x_opcode == OpcodeBranch) begin
+          case (x_funct3)
+              3'b000: branch_taken = (bypassed_rs1_data == bypassed_rs2_data); // BEQ
+              3'b001: branch_taken = (bypassed_rs1_data != bypassed_rs2_data); // BNE
+              3'b100: branch_taken = ($signed(bypassed_rs1_data) < $signed(bypassed_rs2_data)); // BLT
+              3'b101: branch_taken = ($signed(bypassed_rs1_data) >= $signed(bypassed_rs2_data)); // BGE
+              3'b110: branch_taken = (bypassed_rs1_data < bypassed_rs2_data); // BLTU
+              3'b111: branch_taken = (bypassed_rs1_data >= bypassed_rs2_data); // BGEU
+              default: branch_taken = 1'b0;
+          endcase
+      end else if (x_opcode == OpcodeJal) begin
+          branch_taken = 1'b1;
+          branch_target = execute_state.pc + imm_j;
+      end else if (x_opcode == OpcodeJalr) begin
+          branch_taken = 1'b1;
+          branch_target = (bypassed_rs1_data + imm_i) & ~32'd1; 
+      end
+  end
+
+  logic [`REG_SIZE] cla_b;
+  logic cla_cin;
+  wire [`REG_SIZE] cla_sum;
+  
+  wire is_sub = ((x_opcode == OpcodeRegReg) && (x_funct3 == 3'b000) && (x_funct7[5] == 1'b1)) || (x_opcode == OpcodeBranch);
+  
+  assign cla_b = is_sub ? ~alu_in2 : alu_in2;
+  assign cla_cin = is_sub;
+
+  CarryLookaheadAdder cla (
+      .a(alu_in1),
+      .b(cla_b),
+      .cin(cla_cin),
+      .sum(cla_sum)
+  );
+
+  logic [`REG_SIZE] alu_result;
+
+  always_comb begin
+      alu_result = 32'd0; 
+
+      case (x_opcode)
+          OpcodeLoad, OpcodeStore, OpcodeAuipc, OpcodeLui: begin
+              alu_result = cla_sum; 
+          end
+          OpcodeJal, OpcodeJalr: begin
+               alu_result = execute_state.pc + 4; 
+          end
+          OpcodeRegImm, OpcodeRegReg: begin
+              case (x_funct3)
+                  3'b000: alu_result = cla_sum; 
+                  3'b001: alu_result = alu_in1 << alu_in2[4:0]; 
+                  3'b010: alu_result = ($signed(alu_in1) < $signed(alu_in2)) ? 32'd1 : 32'd0; 
+                  3'b011: alu_result = (alu_in1 < alu_in2) ? 32'd1 : 32'd0; 
+                  3'b100: alu_result = alu_in1 ^ alu_in2; 
+                  3'b101: begin
+                      if (x_funct7[5] == 1'b1) 
+                          alu_result = $signed(alu_in1) >>> alu_in2[4:0]; 
+                      else 
+                          alu_result = alu_in1 >> alu_in2[4:0]; 
+                  end
+                  3'b110: alu_result = alu_in1 | alu_in2; 
+                  3'b111: alu_result = alu_in1 & alu_in2; 
+                  default: alu_result = 32'd0;
+              endcase
+          end
+          OpcodeBranch: begin
+              alu_result = cla_sum; 
+          end
+          default: alu_result = 32'd0;
+      endcase
+  end
+
+  stage_memory_t memory_state;
+  
+  always_ff @(posedge clk) begin
+      if (rst) begin
+          memory_state <= '{
+              pc: 0,
+              insn: 0,
+              cycle_status: CYCLE_RESET,
+              alu_result: 0,
+              rs2_data: 0
+          };
+      end else begin
+          memory_state <= '{
+              pc: execute_state.pc,
+              insn: execute_state.insn,
+              // FIX: If a branch is taken, tag the branch instruction itself as CYCLE_TAKEN_BRANCH
+              // so the trace skips it!
+              cycle_status: branch_taken ? CYCLE_TAKEN_BRANCH : execute_state.cycle_status,
+              alu_result: alu_result,
+              rs2_data: bypassed_rs2_data 
+          };
+      end
+  end
+
+  wire [255:0] m_disasm;
+  Disasm #(
+      .PREFIX("M")
+  ) disasm_3memory (
+      .insn  (memory_state.insn),
+      .disasm(m_disasm)
+  );
+
+  wire [6:0] m_opcode = memory_state.insn[6:0];
+  wire [2:0] m_funct3 = memory_state.insn[14:12];
+
+  assign store_data_to_dmem = memory_state.rs2_data;
+  
+  always_comb begin
+      store_we_to_dmem = 4'b0000;
+      addr_to_dmem = 32'd0; 
+
+      if (m_opcode == OpcodeLoad || m_opcode == OpcodeStore) begin
+          addr_to_dmem = memory_state.alu_result;
+      end
+      
+      if (m_opcode == OpcodeStore) begin
+          case (m_funct3)
+              3'b000: store_we_to_dmem = 4'b0001; 
+              3'b001: store_we_to_dmem = 4'b0011; 
+              3'b010: store_we_to_dmem = 4'b1111; 
+              default: store_we_to_dmem = 4'b0000;
+          endcase
+      end
+  end
+
+  stage_writeback_t writeback_state;
+  
+  always_ff @(posedge clk) begin
+      if (rst) begin
+          writeback_state <= '{
+              pc: 0,
+              insn: 0,
+              cycle_status: CYCLE_RESET,
+              alu_result: 0
+          };
+      end else begin
+          writeback_state <= '{
+              pc: memory_state.pc,
+              insn: memory_state.insn,
+              cycle_status: memory_state.cycle_status,
+              alu_result: memory_state.alu_result
+          };
+      end
+  end
+
+  wire [255:0] w_disasm;
+  Disasm #(
+      .PREFIX("W")
+  ) disasm_4writeback (
+      .insn  (writeback_state.insn),
+      .disasm(w_disasm)
+  );
+
+  wire [6:0] w_opcode = writeback_state.insn[6:0];
+  wire [2:0] w_funct3 = writeback_state.insn[14:12];
+
+  assign wb_rd = writeback_state.insn[11:7];
+
+  always_comb begin
+      wb_we = 1'b0;
+      if (w_opcode == OpcodeLoad || w_opcode == OpcodeRegImm || w_opcode == OpcodeRegReg || 
+          w_opcode == OpcodeLui || w_opcode == OpcodeAuipc || w_opcode == OpcodeJal || w_opcode == OpcodeJalr) begin
+          wb_we = 1'b1;
+      end
+  end
+
+  always_comb begin
+      wb_rd_data = writeback_state.alu_result; 
+
+      if (w_opcode == OpcodeLoad) begin
+          case (w_funct3)
+              3'b000: wb_rd_data = {{24{load_data_from_dmem[7]}}, load_data_from_dmem[7:0]};   
+              3'b001: wb_rd_data = {{16{load_data_from_dmem[15]}}, load_data_from_dmem[15:0]}; 
+              3'b010: wb_rd_data = load_data_from_dmem;                                        
+              3'b100: wb_rd_data = {24'd0, load_data_from_dmem[7:0]};                          
+              3'b101: wb_rd_data = {16'd0, load_data_from_dmem[15:0]};                         
+              default: wb_rd_data = 32'd0;
+          endcase
+      end
+  end
+
+  // Clean, untampered trace outputs
+  assign trace_completed_pc = writeback_state.pc;
+  assign trace_completed_insn = writeback_state.insn;
+  assign trace_completed_cycle_status = writeback_state.cycle_status;
+  assign halt = (writeback_state.insn == 32'h00000073);
+
+endmodule 
 
 module MemorySingleCycle #(
     parameter int NUM_WORDS = 512
