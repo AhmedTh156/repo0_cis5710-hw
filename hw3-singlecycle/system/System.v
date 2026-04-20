@@ -47,6 +47,62 @@ module MyClockGen (
 		.LOCK(locked)
 	);
 endmodule
+module DividerOneIter (
+	i_dividend,
+	i_divisor,
+	i_remainder,
+	i_quotient,
+	o_dividend,
+	o_remainder,
+	o_quotient
+);
+	input wire [31:0] i_dividend;
+	input wire [31:0] i_divisor;
+	input wire [31:0] i_remainder;
+	input wire [31:0] i_quotient;
+	output wire [31:0] o_dividend;
+	output wire [31:0] o_remainder;
+	output wire [31:0] o_quotient;
+	wire [31:0] partial_rem;
+	assign partial_rem = (i_remainder << 1) | ((i_dividend >> 31) & 32'h00000001);
+	assign o_remainder = (partial_rem < i_divisor ? partial_rem : partial_rem - i_divisor);
+	assign o_quotient = (partial_rem < i_divisor ? i_quotient << 1 : (i_quotient << 1) | 32'h00000001);
+	assign o_dividend = i_dividend << 1;
+endmodule
+module DividerUnsigned (
+	i_dividend,
+	i_divisor,
+	o_remainder,
+	o_quotient
+);
+	input wire [31:0] i_dividend;
+	input wire [31:0] i_divisor;
+	output wire [31:0] o_remainder;
+	output wire [31:0] o_quotient;
+	wire [31:0] div_wire [32:0];
+	wire [31:0] rem_wire [32:0];
+	wire [31:0] quo_wire [32:0];
+	assign div_wire[0] = i_dividend;
+	assign rem_wire[0] = 32'h00000000;
+	assign quo_wire[0] = 32'h00000000;
+	genvar _gv_i_1;
+	generate
+		for (_gv_i_1 = 0; _gv_i_1 < 32; _gv_i_1 = _gv_i_1 + 1) begin : gen_divider
+			localparam i = _gv_i_1;
+			DividerOneIter iter(
+				.i_dividend(div_wire[i]),
+				.i_divisor(i_divisor),
+				.i_remainder(rem_wire[i]),
+				.i_quotient(quo_wire[i]),
+				.o_dividend(div_wire[i + 1]),
+				.o_remainder(rem_wire[i + 1]),
+				.o_quotient(quo_wire[i + 1])
+			);
+		end
+	endgenerate
+	assign o_quotient = quo_wire[32];
+	assign o_remainder = rem_wire[32];
+endmodule
 module gp1 (
 	a,
 	b,
@@ -212,10 +268,10 @@ module DatapathSingleCycle (
 	output reg halt;
 	output wire [31:0] pc_to_imem;
 	input wire [31:0] insn_from_imem;
-	output wire [31:0] addr_to_dmem;
+	output reg [31:0] addr_to_dmem;
 	input wire [31:0] load_data_from_dmem;
-	output wire [31:0] store_data_to_dmem;
-	output wire [3:0] store_we_to_dmem;
+	output reg [31:0] store_data_to_dmem;
+	output reg [3:0] store_we_to_dmem;
 	output wire [31:0] trace_completed_pc;
 	output wire [31:0] trace_completed_insn;
 	output wire [31:0] trace_completed_cycle_status;
@@ -230,8 +286,7 @@ module DatapathSingleCycle (
 	wire [4:0] insn_rd;
 	wire [6:0] insn_opcode;
 	assign {insn_funct7, insn_rs2, insn_rs1, insn_funct3, insn_rd, insn_opcode} = insn_from_imem;
-	wire [11:0] imm_i;
-	assign imm_i = insn_from_imem[31:20];
+	wire [11:0] imm_i = insn_from_imem[31:20];
 	wire [4:0] imm_shamt = insn_from_imem[24:20];
 	wire [11:0] imm_s;
 	assign imm_s[11:5] = insn_funct7;
@@ -251,60 +306,16 @@ module DatapathSingleCycle (
 	localparam [6:0] OpStore = 7'b0100011;
 	localparam [6:0] OpBranch = 7'b1100011;
 	localparam [6:0] OpJalr = 7'b1100111;
-	localparam [6:0] OpMiscMem = 7'b0001111;
 	localparam [6:0] OpJal = 7'b1101111;
 	localparam [6:0] OpRegImm = 7'b0010011;
 	localparam [6:0] OpRegReg = 7'b0110011;
 	localparam [6:0] OpEnviron = 7'b1110011;
 	localparam [6:0] OpAuipc = 7'b0010111;
 	localparam [6:0] OpLui = 7'b0110111;
-	wire insn_lui = insn_opcode == OpLui;
-	wire insn_auipc = insn_opcode == OpAuipc;
-	wire insn_jal = insn_opcode == OpJal;
-	wire insn_jalr = insn_opcode == OpJalr;
-	wire insn_beq = (insn_opcode == OpBranch) && (insn_from_imem[14:12] == 3'b000);
-	wire insn_bne = (insn_opcode == OpBranch) && (insn_from_imem[14:12] == 3'b001);
-	wire insn_blt = (insn_opcode == OpBranch) && (insn_from_imem[14:12] == 3'b100);
-	wire insn_bge = (insn_opcode == OpBranch) && (insn_from_imem[14:12] == 3'b101);
-	wire insn_bltu = (insn_opcode == OpBranch) && (insn_from_imem[14:12] == 3'b110);
-	wire insn_bgeu = (insn_opcode == OpBranch) && (insn_from_imem[14:12] == 3'b111);
-	wire insn_lb = (insn_opcode == OpLoad) && (insn_from_imem[14:12] == 3'b000);
-	wire insn_lh = (insn_opcode == OpLoad) && (insn_from_imem[14:12] == 3'b001);
-	wire insn_lw = (insn_opcode == OpLoad) && (insn_from_imem[14:12] == 3'b010);
-	wire insn_lbu = (insn_opcode == OpLoad) && (insn_from_imem[14:12] == 3'b100);
-	wire insn_lhu = (insn_opcode == OpLoad) && (insn_from_imem[14:12] == 3'b101);
-	wire insn_sb = (insn_opcode == OpStore) && (insn_from_imem[14:12] == 3'b000);
-	wire insn_sh = (insn_opcode == OpStore) && (insn_from_imem[14:12] == 3'b001);
-	wire insn_sw = (insn_opcode == OpStore) && (insn_from_imem[14:12] == 3'b010);
-	wire insn_addi = (insn_opcode == OpRegImm) && (insn_from_imem[14:12] == 3'b000);
-	wire insn_slti = (insn_opcode == OpRegImm) && (insn_from_imem[14:12] == 3'b010);
-	wire insn_sltiu = (insn_opcode == OpRegImm) && (insn_from_imem[14:12] == 3'b011);
-	wire insn_xori = (insn_opcode == OpRegImm) && (insn_from_imem[14:12] == 3'b100);
-	wire insn_ori = (insn_opcode == OpRegImm) && (insn_from_imem[14:12] == 3'b110);
-	wire insn_andi = (insn_opcode == OpRegImm) && (insn_from_imem[14:12] == 3'b111);
-	wire insn_slli = ((insn_opcode == OpRegImm) && (insn_from_imem[14:12] == 3'b001)) && (insn_from_imem[31:25] == 7'd0);
-	wire insn_srli = ((insn_opcode == OpRegImm) && (insn_from_imem[14:12] == 3'b101)) && (insn_from_imem[31:25] == 7'd0);
-	wire insn_srai = ((insn_opcode == OpRegImm) && (insn_from_imem[14:12] == 3'b101)) && (insn_from_imem[31:25] == 7'b0100000);
-	wire insn_add = ((insn_opcode == OpRegReg) && (insn_from_imem[14:12] == 3'b000)) && (insn_from_imem[31:25] == 7'd0);
-	wire insn_sub = ((insn_opcode == OpRegReg) && (insn_from_imem[14:12] == 3'b000)) && (insn_from_imem[31:25] == 7'b0100000);
-	wire insn_sll = ((insn_opcode == OpRegReg) && (insn_from_imem[14:12] == 3'b001)) && (insn_from_imem[31:25] == 7'd0);
-	wire insn_slt = ((insn_opcode == OpRegReg) && (insn_from_imem[14:12] == 3'b010)) && (insn_from_imem[31:25] == 7'd0);
-	wire insn_sltu = ((insn_opcode == OpRegReg) && (insn_from_imem[14:12] == 3'b011)) && (insn_from_imem[31:25] == 7'd0);
-	wire insn_xor = ((insn_opcode == OpRegReg) && (insn_from_imem[14:12] == 3'b100)) && (insn_from_imem[31:25] == 7'd0);
-	wire insn_srl = ((insn_opcode == OpRegReg) && (insn_from_imem[14:12] == 3'b101)) && (insn_from_imem[31:25] == 7'd0);
-	wire insn_sra = ((insn_opcode == OpRegReg) && (insn_from_imem[14:12] == 3'b101)) && (insn_from_imem[31:25] == 7'b0100000);
-	wire insn_or = ((insn_opcode == OpRegReg) && (insn_from_imem[14:12] == 3'b110)) && (insn_from_imem[31:25] == 7'd0);
-	wire insn_and = ((insn_opcode == OpRegReg) && (insn_from_imem[14:12] == 3'b111)) && (insn_from_imem[31:25] == 7'd0);
-	wire insn_mul = ((insn_opcode == OpRegReg) && (insn_from_imem[31:25] == 7'd1)) && (insn_from_imem[14:12] == 3'b000);
-	wire insn_mulh = ((insn_opcode == OpRegReg) && (insn_from_imem[31:25] == 7'd1)) && (insn_from_imem[14:12] == 3'b001);
-	wire insn_mulhsu = ((insn_opcode == OpRegReg) && (insn_from_imem[31:25] == 7'd1)) && (insn_from_imem[14:12] == 3'b010);
-	wire insn_mulhu = ((insn_opcode == OpRegReg) && (insn_from_imem[31:25] == 7'd1)) && (insn_from_imem[14:12] == 3'b011);
-	wire insn_div = ((insn_opcode == OpRegReg) && (insn_from_imem[31:25] == 7'd1)) && (insn_from_imem[14:12] == 3'b100);
-	wire insn_divu = ((insn_opcode == OpRegReg) && (insn_from_imem[31:25] == 7'd1)) && (insn_from_imem[14:12] == 3'b101);
-	wire insn_rem = ((insn_opcode == OpRegReg) && (insn_from_imem[31:25] == 7'd1)) && (insn_from_imem[14:12] == 3'b110);
-	wire insn_remu = ((insn_opcode == OpRegReg) && (insn_from_imem[31:25] == 7'd1)) && (insn_from_imem[14:12] == 3'b111);
 	wire insn_ecall = (insn_opcode == OpEnviron) && (insn_from_imem[31:7] == 25'd0);
-	wire insn_fence = insn_opcode == OpMiscMem;
+	wire insn_sub = ((insn_opcode == OpRegReg) && (insn_from_imem[14:12] == 3'b000)) && (insn_from_imem[31:25] == 7'b0100000);
+	wire insn_srai = ((insn_opcode == OpRegImm) && (insn_from_imem[14:12] == 3'b101)) && (insn_from_imem[31:25] == 7'b0100000);
+	wire insn_sra = ((insn_opcode == OpRegReg) && (insn_from_imem[14:12] == 3'b101)) && (insn_from_imem[31:25] == 7'b0100000);
 	reg [31:0] pcNext;
 	always @(posedge clk)
 		if (rst)
@@ -339,7 +350,6 @@ module DatapathSingleCycle (
 		.rs1_data(rs1_data),
 		.rs2_data(rs2_data)
 	);
-	reg illegal_insn;
 	reg [31:0] cla_a;
 	reg [31:0] cla_b;
 	reg cla_cin;
@@ -350,22 +360,131 @@ module DatapathSingleCycle (
 		.cin(cla_cin),
 		.sum(cla_sum)
 	);
-	reg take_branch;
+	wire signed [64:0] product_signed;
+	wire signed [64:0] product_su;
+	wire [63:0] product_unsigned;
+	assign product_signed = $signed(rs1_data) * $signed(rs2_data);
+	assign product_su = $signed(rs1_data) * $signed({1'b0, rs2_data});
+	assign product_unsigned = rs1_data * rs2_data;
+	wire rs1_is_neg;
+	wire rs2_is_neg;
+	wire [31:0] rs1_abs;
+	wire [31:0] rs2_abs;
+	assign rs1_is_neg = rs1_data[31];
+	assign rs2_is_neg = rs2_data[31];
+	assign rs1_abs = (rs1_is_neg ? ~rs1_data + 1'b1 : rs1_data);
+	assign rs2_abs = (rs2_is_neg ? ~rs2_data + 1'b1 : rs2_data);
+	reg [31:0] div_dividend;
+	reg [31:0] div_divisor;
+	wire [31:0] div_quotient;
+	wire [31:0] div_remainder;
+	DividerUnsigned divider(
+		.i_dividend(div_dividend),
+		.i_divisor(div_divisor),
+		.o_quotient(div_quotient),
+		.o_remainder(div_remainder)
+	);
+	wire [31:0] div_quotient_signed;
+	wire [31:0] div_remainder_signed;
+	wire q_is_neg;
+	wire r_is_neg;
+	assign q_is_neg = rs1_is_neg ^ rs2_is_neg;
+	assign r_is_neg = rs1_is_neg;
+	assign div_quotient_signed = (q_is_neg ? ~div_quotient + 1'b1 : div_quotient);
+	assign div_remainder_signed = (r_is_neg ? ~div_remainder + 1'b1 : div_remainder);
 	always @(*) begin
 		if (_sv2v_0)
 			;
-		illegal_insn = 1'b0;
+		if ((insn_funct3 == 3'b101) || (insn_funct3 == 3'b111)) begin
+			div_dividend = rs1_data;
+			div_divisor = rs2_data;
+		end
+		else begin
+			div_dividend = rs1_abs;
+			div_divisor = rs2_abs;
+		end
+	end
+	reg take_branch;
+	reg is_jump;
+	reg [31:0] jump_target;
+	reg [31:0] mem_addr;
+	reg [1:0] mem_offset;
+	reg [31:0] shifted_load_data;
+	always @(*) begin
+		if (_sv2v_0)
+			;
 		reg_we = 1'b0;
 		rd_data = 32'd0;
 		halt = 1'b0;
 		take_branch = 1'b0;
+		is_jump = 1'b0;
+		jump_target = 32'd0;
 		cla_a = 32'd0;
 		cla_b = 32'd0;
 		cla_cin = 1'b0;
+		addr_to_dmem = 32'd0;
+		store_we_to_dmem = 4'b0000;
+		store_data_to_dmem = 32'd0;
+		mem_addr = 32'd0;
+		mem_offset = 2'd0;
+		shifted_load_data = 32'd0;
 		case (insn_opcode)
 			OpLui: begin
 				reg_we = 1'b1;
 				rd_data = imm_u;
+			end
+			OpAuipc: begin
+				reg_we = 1'b1;
+				rd_data = pcCurrent + imm_u;
+			end
+			OpJal: begin
+				reg_we = 1'b1;
+				rd_data = pcCurrent + 32'd4;
+				is_jump = 1'b1;
+				jump_target = pcCurrent + imm_j_sext;
+			end
+			OpJalr: begin
+				reg_we = 1'b1;
+				rd_data = pcCurrent + 32'd4;
+				is_jump = 1'b1;
+				jump_target = (rs1_data + imm_i_sext) & 32'hfffffffe;
+			end
+			OpLoad: begin
+				reg_we = 1'b1;
+				mem_addr = rs1_data + imm_i_sext;
+				addr_to_dmem = {mem_addr[31:2], 2'b00};
+				mem_offset = mem_addr[1:0];
+				shifted_load_data = load_data_from_dmem >> ({3'b000, mem_offset} * 8);
+				case (insn_funct3)
+					3'b000: rd_data = {{24 {shifted_load_data[7]}}, shifted_load_data[7:0]};
+					3'b001: rd_data = {{16 {shifted_load_data[15]}}, shifted_load_data[15:0]};
+					3'b010: rd_data = shifted_load_data;
+					3'b100: rd_data = {24'd0, shifted_load_data[7:0]};
+					3'b101: rd_data = {16'd0, shifted_load_data[15:0]};
+					default:
+						;
+				endcase
+			end
+			OpStore: begin
+				mem_addr = rs1_data + imm_s_sext;
+				addr_to_dmem = {mem_addr[31:2], 2'b00};
+				mem_offset = mem_addr[1:0];
+				case (insn_funct3)
+					3'b000: begin
+						store_we_to_dmem = 4'b0001 << mem_offset;
+						store_data_to_dmem = rs2_data << ({3'b000, mem_offset} * 8);
+					end
+					3'b001: begin
+						store_we_to_dmem = 4'b0011 << mem_offset;
+						store_data_to_dmem = rs2_data << ({3'b000, mem_offset} * 8);
+					end
+					3'b010: begin
+						store_we_to_dmem = 4'b1111;
+						store_data_to_dmem = rs2_data;
+					end
+					default:
+						;
+				endcase
 			end
 			OpRegImm: begin
 				reg_we = 1'b1;
@@ -387,7 +506,8 @@ module DatapathSingleCycle (
 							rd_data = rs1_data >> imm_shamt;
 					3'b110: rd_data = rs1_data | imm_i_sext;
 					3'b111: rd_data = rs1_data & imm_i_sext;
-					default: illegal_insn = 1'b1;
+					default:
+						;
 				endcase
 			end
 			OpBranch:
@@ -398,37 +518,76 @@ module DatapathSingleCycle (
 					3'b101: take_branch = $signed(rs1_data) >= $signed(rs2_data);
 					3'b110: take_branch = rs1_data < rs2_data;
 					3'b111: take_branch = rs1_data >= rs2_data;
-					default: illegal_insn = 1'b1;
+					default:
+						;
 				endcase
 			OpRegReg: begin
 				reg_we = 1'b1;
-				case (insn_funct3)
-					3'b000: begin
-						cla_a = rs1_data;
-						cla_b = (insn_sub ? ~rs2_data : rs2_data);
-						cla_cin = (insn_sub ? 1'b1 : 1'b0);
-						rd_data = cla_sum;
-					end
-					3'b001: rd_data = rs1_data << rs2_data[4:0];
-					3'b010: rd_data = ($signed(rs1_data) < $signed(rs2_data) ? 32'd1 : 32'd0);
-					3'b011: rd_data = (rs1_data < rs2_data ? 32'd1 : 32'd0);
-					3'b100: rd_data = rs1_data ^ rs2_data;
-					3'b101:
-						if (insn_sra)
-							rd_data = $signed(rs1_data) >>> rs2_data[4:0];
-						else
-							rd_data = rs1_data >> rs2_data[4:0];
-					3'b110: rd_data = rs1_data | rs2_data;
-					3'b111: rd_data = rs1_data & rs2_data;
-					default: illegal_insn = 1'b1;
-				endcase
+				if (insn_funct7 == 7'd1)
+					case (insn_funct3)
+						3'b000: rd_data = product_unsigned[31:0];
+						3'b001: rd_data = product_signed[63:32];
+						3'b010: rd_data = product_su[63:32];
+						3'b011: rd_data = product_unsigned[63:32];
+						3'b100:
+							if (rs2_data == 32'd0)
+								rd_data = 32'hffffffff;
+							else if ((rs1_data == 32'h80000000) && (rs2_data == 32'hffffffff))
+								rd_data = 32'h80000000;
+							else
+								rd_data = div_quotient_signed;
+						3'b101:
+							if (rs2_data == 32'd0)
+								rd_data = 32'hffffffff;
+							else
+								rd_data = div_quotient;
+						3'b110:
+							if (rs2_data == 32'd0)
+								rd_data = rs1_data;
+							else if ((rs1_data == 32'h80000000) && (rs2_data == 32'hffffffff))
+								rd_data = 32'd0;
+							else
+								rd_data = div_remainder_signed;
+						3'b111:
+							if (rs2_data == 32'd0)
+								rd_data = rs1_data;
+							else
+								rd_data = div_remainder;
+						default:
+							;
+					endcase
+				else
+					case (insn_funct3)
+						3'b000: begin
+							cla_a = rs1_data;
+							cla_b = (insn_sub ? ~rs2_data : rs2_data);
+							cla_cin = (insn_sub ? 1'b1 : 1'b0);
+							rd_data = cla_sum;
+						end
+						3'b001: rd_data = rs1_data << rs2_data[4:0];
+						3'b010: rd_data = ($signed(rs1_data) < $signed(rs2_data) ? 32'd1 : 32'd0);
+						3'b011: rd_data = (rs1_data < rs2_data ? 32'd1 : 32'd0);
+						3'b100: rd_data = rs1_data ^ rs2_data;
+						3'b101:
+							if (insn_sra)
+								rd_data = $signed(rs1_data) >>> rs2_data[4:0];
+							else
+								rd_data = rs1_data >> rs2_data[4:0];
+						3'b110: rd_data = rs1_data | rs2_data;
+						3'b111: rd_data = rs1_data & rs2_data;
+						default:
+							;
+					endcase
 			end
 			OpEnviron:
 				if (insn_ecall)
 					halt = 1'b1;
-			default: illegal_insn = 1'b1;
+			default:
+				;
 		endcase
-		if (take_branch)
+		if (is_jump)
+			pcNext = jump_target;
+		else if (take_branch)
 			pcNext = pcCurrent + imm_b_sext;
 		else
 			pcNext = pcCurrent + 32'd4;
@@ -464,7 +623,7 @@ module MemorySingleCycle (
 	localparam signed [31:0] AddrLsb = 2;
 	always @(posedge clock_mem)
 		if (rst)
-			;
+			insn_from_imem <= 32'h00000013;
 		else
 			insn_from_imem <= mem_array[{pc_to_imem[AddrMsb:AddrLsb]}];
 	always @(negedge clock_mem)
